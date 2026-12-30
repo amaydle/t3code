@@ -137,8 +137,13 @@ const decodeElevenLabsVoices = Schema.decodeUnknownEffect(
   ),
 );
 
+const OPENAI_SPEECH_ENV_KEY = process.env.T3_OPENAI_SPEECH_API_KEY?.trim() || undefined;
 const endpoints = {
-  openai: { url: "https://api.openai.com/v1/audio/transcriptions", model: "gpt-transcribe" },
+  openai: {
+    url:
+      process.env.T3_OPENAI_SPEECH_URL?.trim() || "https://api.openai.com/v1/audio/transcriptions",
+    model: process.env.T3_OPENAI_SPEECH_MODEL?.trim() || "gpt-transcribe",
+  },
   xai: { url: "https://api.x.ai/v1/stt", model: "grok-voice-transcribe-2.0" },
   openrouter: { url: "https://openrouter.ai/api/v1/audio/transcriptions" },
   elevenlabs: { url: "https://api.elevenlabs.io/v1/speech-to-text", model: "scribe_v3" },
@@ -366,7 +371,7 @@ export const layer = Layer.effect(
     const configured = Effect.fn("CloudSpeech.configured")(function* (warm?: CloudSpeechProvider) {
       const { openai, xai, openrouter, elevenlabs } = yield* credentials;
       const keys: CloudSpeechKeys = {
-        openai: Boolean(openai),
+        openai: Boolean(openai || OPENAI_SPEECH_ENV_KEY),
         xai: Boolean(xai),
         openrouter: Boolean(openrouter),
         elevenlabs: Boolean(elevenlabs),
@@ -801,8 +806,10 @@ export const layer = Layer.effect(
         model?: string,
         encoding: SpeechAudioEncoding | "m4a" = "float32",
       ) {
+        const envKey = provider === "openai" ? OPENAI_SPEECH_ENV_KEY : undefined;
         const source = (yield* credentials)[provider];
-        if (!source) return yield* new CloudSpeechError({ provider, reason: "missing-key" });
+        if (!source && !envKey)
+          return yield* new CloudSpeechError({ provider, reason: "missing-key" });
         if (provider === "openrouter" && (!model || !isModelId(model)))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
         // PCM16 goes straight into the WAV container without a Float32 widening round-trip.
@@ -827,10 +834,13 @@ export const layer = Layer.effect(
         const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
-        const key = yield* resolveKey(
-          source,
-          (reason, cause) => new CloudSpeechError({ provider, reason, cause }),
-        );
+        const key =
+          !source && envKey
+            ? envKey
+            : yield* resolveKey(
+                source,
+                (reason, cause) => new CloudSpeechError({ provider, reason, cause }),
+              );
         const format = encoding === "m4a" ? "m4a" : "wav";
         const file = () =>
           new File(
@@ -853,12 +863,14 @@ export const layer = Layer.effect(
         const unavailable = (cause: unknown) =>
           new CloudSpeechError({ provider, reason: "unavailable", cause });
         // A catalog fetch or vault lookup may have outlived the credential it started with.
-        const current = (yield* credentials)[provider];
-        if (!source || !current || !sameCredential(source, current))
-          return yield* new CloudSpeechError({
-            provider,
-            reason: current ? "key-changed" : "missing-key",
-          });
+        if (source) {
+          const current = (yield* credentials)[provider];
+          if (!current || !sameCredential(source, current))
+            return yield* new CloudSpeechError({
+              provider,
+              reason: current ? "key-changed" : "missing-key",
+            });
+        }
         const response = yield* execute(request).pipe(Effect.mapError(unavailable));
         // The error body is read after the deadline below, so it cannot cost the reason.
         if (response.status < 200 || response.status >= 300)
